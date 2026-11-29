@@ -90,10 +90,9 @@ function startSyncScheduler() {
       userSyncRunning = false;
     }
   };
-  // Only in SAP mode and synced mode: in local mode the users table is managed by hand and must
+  // Only in SAP mode: in local mode the users table is managed by hand and must
   // not be touched by a SAP sync.
-  const schedMode = String(process.env.AUTH_MODE || 'local').toLowerCase();
-  if (schedMode === 'sap' || schedMode === 'synced') {
+  if (String(process.env.AUTH_MODE || 'local').toLowerCase() === 'sap') {
     setInterval(runUserSync, userInterval);
     setTimeout(runUserSync, 10000); // once shortly after startup
   }

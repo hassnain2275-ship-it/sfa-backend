@@ -7,7 +7,6 @@
 //   salesman   - no access (403)
 const express = require('express');
 const ExcelJS = require('exceljs');
-const bcrypt = require('bcrypt');
 const pool = require('../db');
 const { requireAuth, requireRole } = require('../middleware/auth');
 const rules = require('../services/dailyRules');
@@ -450,20 +449,6 @@ router.patch('/users/:id/manager', requireRole('admin'), wrap(async (req, res) =
   res.json({ ok: true });
 }));
 
-// Set / reset the app password of an employee (AUTH_MODE=synced). Admin only.
-// The password is stored as a bcrypt hash; it is never written to the audit log or the console.
-router.post('/users/:id/password', requireRole('admin'), wrap(async (req, res) => {
-  const pw = String(req.body.password || '');
-  if (pw.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-  if (Buffer.byteLength(pw, 'utf8') > 72) return res.status(400).json({ error: 'Password is too long (72 characters at most).' });
-  const id = Number(req.params.id);
-  const u = (await pool.query('SELECT id, name, sap_user_code FROM users WHERE id=$1', [id])).rows[0];
-  if (!u) return res.status(404).json({ error: 'User not found' });
-  await pool.query('UPDATE users SET password_hash=$1 WHERE id=$2', [await bcrypt.hash(pw, 10), id]);
-  await audit(req, 'password_set', 'user', id, { for: u.sap_user_code || u.name });
-  res.json({ ok: true });
-}));
-
 router.get('/audit', requireRole('admin'), wrap(async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -657,18 +642,6 @@ router.post('/sync/master-data', requireRole('admin'), wrap(async (req, res) => 
   } catch (err) {
     const msg = err.response ? JSON.stringify(err.response.data) : err.message;
     res.status(502).json({ error: 'SAP sync failed: ' + msg.slice(0, 300) });
-  }
-}));
-
-// Pull the SAP users right now (new users, locks, Employee links) instead of waiting for the 5-minute sync.
-router.post('/sync/users', requireRole('admin'), wrap(async (req, res) => {
-  try {
-    const n = await require('../services/sapService').pullUsers();
-    await audit(req, 'users_sync', 'sap', 'now', { users: n });
-    res.json({ ok: true, users: n });
-  } catch (err) {
-    console.error('[user sync] manual run failed:', err.message);
-    res.status(502).json({ error: 'Could not reach SAP to sync users. Check that the SAP bridge is running and try again.' });
   }
 }));
 

@@ -6,6 +6,28 @@ const router = express.Router();
 
 const VALID_TYPES = ['travel', 'ta_da', 'outstation', 'other', 'absence'];
 
+// The expense sheet can only be booked for TODAY (company time zone). A row typed offline can reach the server a
+// little later, so up to EXPENSE_MAX_BACKDATE_DAYS (default 3) days back is still accepted; the future never is.
+const SHEET_TZ = process.env.COMPANY_TZ || process.env.REPORT_TZ || 'Asia/Karachi';
+const MAX_BACKDATE_DAYS = Number(process.env.EXPENSE_MAX_BACKDATE_DAYS || 3);
+function todayInCompanyTz() {
+  return new Date().toLocaleDateString('en-CA', { timeZone: SHEET_TZ }); // YYYY-MM-DD
+}
+function checkSheetDate(value, backdateDays) {
+  const d = String(value || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) return 'A valid date is required.';
+  const today = todayInCompanyTz();
+  if (d > today) return 'Expenses cannot be booked for a future date.';
+  const min = new Date(today + 'T00:00:00Z');
+  min.setUTCDate(min.getUTCDate() - backdateDays);
+  if (d < min.toISOString().slice(0, 10)) return 'Expenses can only be booked for today.';
+  return null;
+}
+function sheetDateError(payload, backdateDays) {
+  if ((payload.expense_type || 'travel') !== 'travel') return null; // only the sheet rows are date-limited
+  return checkSheetDate(payload.start_date || payload.expense_date, backdateDays);
+}
+
 // Total is always calculated server-side, never trusted purely from the
 // client - one formula per expense_type.
 function computeAmount(type, payload) {
@@ -38,7 +60,7 @@ async function insertExpense(userId, payload) {
     start_date, end_date,
     nights, ta_amount, da_amount,
     category, absence_reason, remarks,
-    detail, fuel_allowance, car_allowance,
+    detail, fuel_allowance, car_allowance, distance_km,
     expense_date, created_offline,
   } = payload;
 
@@ -102,11 +124,24 @@ async function insertExpense(userId, payload) {
       baseValues
     );
   }
+  // Expense sheet v2 (sql 009): Distance and KM Allowance (= Total KM x Rate Per KM, always worked out here).
+  // Separate best-effort statement so a database that has not run 009 yet keeps working.
+  if (expense_type === 'travel') {
+    try {
+      await pool.query('UPDATE expenses SET distance_km = $1, km_allowance = $2 WHERE id = $3',
+        [distance_km ?? null, Number(km || 0) * Number(rate_per_km || 0), result.rows[0].id]);
+    } catch (err) {
+      if (err.code !== '42703') throw err;
+      console.warn('[expenses] distance_km/km_allowance columns missing - run migrations/009_expense_sheet_v2.sql');
+    }
+  }
   return { client_uuid, status: 'saved', expense_id: result.rows[0].id, total_amount: total };
 }
 
 router.post('/', requireAuth, async (req, res) => {
   try {
+    const dateError = sheetDateError(req.body, 0); // a direct online save: strictly today
+    if (dateError) return res.status(400).json({ error: dateError });
     const result = await insertExpense(req.user.id, { ...req.body, created_offline: false });
     res.status(201).json(result);
   } catch (err) {
@@ -120,7 +155,15 @@ router.post('/sync-batch', requireAuth, async (req, res) => {
     const { expenses } = req.body;
     if (!Array.isArray(expenses)) return res.status(400).json({ error: 'expenses must be an array' });
     const results = [];
-    for (const e of expenses) results.push(await insertExpense(req.user.id, { ...e }));
+    for (const e of expenses) {
+      const dateError = sheetDateError(e, MAX_BACKDATE_DAYS); // queued rows may arrive a little late
+      if (dateError) {
+        // a row that can never be valid must not block the others
+        results.push({ client_uuid: e.client_uuid, status: 'rejected', error: dateError });
+        continue;
+      }
+      results.push(await insertExpense(req.user.id, { ...e }));
+    }
     res.json({ synced: results.length, results });
   } catch (err) {
     console.error(err);
