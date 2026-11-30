@@ -336,7 +336,7 @@ async function go(k) {
 
 // ---------------- SAP Reports (read live from SAP) ----------------
 const SR = {
-  'region-sales': { title: 'Invoice Wise Region Sales', kind: 'Invoices', note: 'Provisional. Built from the client\'s saved query; compare the totals with SAP\'s own report before relying on it.', filters: ['item', 'region', 'town', 'area', 'customer'] },
+  'region-sales': { title: 'Invoice Wise Region Sales', kind: 'Invoices', note: 'Provisional. Built from the saved query; compare the totals with SAP\'s own report before relying on it.', filters: ['item', 'region', 'town', 'area', 'customer'] },
   'monthly-sales': { title: 'Monthly sales', kind: 'Sales orders', note: 'Sales orders in SAP, grouped by month and customer. Amounts are before tax.', filters: ['item', 'customer'] },
   'party-wise': { title: 'Party wise sales', kind: 'Sales orders', note: 'Sales orders in SAP, grouped by customer. Amounts are before tax.', filters: ['item', 'customer'] },
   'customer-status': { title: 'Monthly customer status', kind: 'Sales orders', note: 'Orders, amount before tax and last order date per customer per month.', filters: ['item', 'customer'] },
