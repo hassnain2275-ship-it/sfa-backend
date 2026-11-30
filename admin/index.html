@@ -168,7 +168,7 @@
 // The dashboard talks to the same server that served this page, so it works on http://localhost:4000/admin/ and on
 // https://enlighten-paddle-untagged.ngrok-free.dev/admin/ without any setting. (Only when the file is opened straight
 // from disk does it fall back to the ngrok address.)
-const API = (/^https?:$/.test(location.protocol) ? location.origin : 'https://enlighten-paddle-untagged.ngrok-free.dev') + '/api/v1';
+const API = 'https://sfa-backend-wniw.onrender.com/api/v1';
 const BASE_HEADERS = { 'ngrok-skip-browser-warning': '1' };   // stops ngrok's free-plan warning page from answering API calls
 let token = sessionStorage.getItem('sfa_admin_token');
 let me = null, employees = [], page = 'overview';
