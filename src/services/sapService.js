@@ -186,6 +186,127 @@ async function pushPendingTimeSheets() {
   return { successCount, errorCount, total: pending.length };
 }
 
+// ---------- PUSH EXPENSE SHEET ROWS -> SAP UDO "Expense Sheet" (@EXPESEH header + @EXPENSER rows) ----------
+// One SAP document per employee per month (U_EMPID + U_EXPM). Every app row (expense_type 'travel') becomes one row
+// of that document; if the month's document already exists, the new rows are appended to it.
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+function monthLabel(ym) {
+  // '2026-11' -> 'November 2026'  (this is what is written to U_EXPM; change it here if the client wants another format)
+  const m = /^(\d{4})-(\d{2})$/.exec(String(ym || ''));
+  return m ? `${MONTHS[Number(m[2]) - 1]} ${m[1]}` : String(ym || '');
+}
+let expensePausedUntil = 0;
+let lastExpenseUnlinkedWarning = 0;
+
+async function pushPendingExpenses() {
+  if (String(process.env.SAP_EXPENSE_SYNC || 'on').toLowerCase() !== 'on') {
+    return { successCount: 0, errorCount: 0, total: 0, disabled: true };
+  }
+  if (Date.now() < expensePausedUntil) return { successCount: 0, errorCount: 0, total: 0, paused: true };
+
+  let pending;
+  try {
+    ({ rows: pending } = await pool.query(
+      `SELECT e.id, e.user_id, to_char(e.start_date, 'YYYY-MM-DD') AS start_day, e.from_location, e.to_location, e.distance_km, e.km, e.rate_per_km,
+              e.ta_amount, e.da_amount, e.car_allowance, e.fuel_allowance, e.km_allowance, e.amount, e.remarks,
+              COALESCE(e.expense_month, to_char(e.start_date, 'YYYY-MM')) AS month,
+              u.name AS user_name, u.sap_user_code,
+              COALESCE(NULLIF(u.sap_employee_id::text, ''), CASE WHEN LOWER(COALESCE($1, '')) = 'usercode' THEN u.sap_user_code END) AS sap_employee_id
+         FROM expenses e JOIN users u ON u.id = e.user_id
+        WHERE e.expense_type = 'travel' AND COALESCE(e.sap_synced, FALSE) = FALSE
+        ORDER BY e.user_id, e.start_date, e.id LIMIT 200`, [process.env.SAP_EXPENSE_EMPID_FALLBACK || '']));
+  } catch (err) {
+    if (err.code === '42703') { // 010_expense_sap.sql not run yet
+      console.warn('[expense sync] columns missing - run backend/migrations/010_expense_sap.sql');
+      expensePausedUntil = Date.now() + 10 * 60 * 1000;
+      return { successCount: 0, errorCount: 0, total: 0, paused: true };
+    }
+    throw err;
+  }
+
+  // rows of users that have no SAP employee yet just wait
+  const waiting = pending.filter((r) => !r.sap_employee_id);
+  if (waiting.length > 0) {
+    await pool.query(
+      `UPDATE expenses SET sap_sync_error = $1 WHERE id = ANY($2::int[]) AND sap_sync_error IS DISTINCT FROM $1`,
+      [NO_EMPLOYEE_MSG, waiting.map((r) => r.id)]);
+    if (Date.now() - lastExpenseUnlinkedWarning > 30 * 60 * 1000) {
+      lastExpenseUnlinkedWarning = Date.now();
+      console.warn('[expense sync] waiting for a SAP employee link: ' + [...new Set(waiting.map((r) => r.user_name))].join(', '));
+    }
+  }
+  const ready = pending.filter((r) => r.sap_employee_id);
+
+  // group: one SAP call per employee + month
+  const groups = new Map();
+  for (const r of ready) {
+    const key = r.user_id + '|' + r.month;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+
+  let successCount = 0;
+  let errorCount = 0;
+  for (const rows of groups.values()) {
+    const first = rows[0];
+    const ids = rows.map((r) => r.id);
+    try {
+      // The employee's own remark wins; only when nobody typed one does the sheet say it was auto-calculated.
+      const AUTO_REMARK = 'Auto-calculated from SFA App';
+      const isAuto = (x) => !x || !String(x).trim() || /^auto-calculated from/i.test(String(x).trim());
+      const typed = rows.find((r) => !isAuto(r.remarks));
+      const remark = typed ? String(typed.remarks).trim() : AUTO_REMARK;
+      const payload = {
+        EmployeeID: String(first.sap_employee_id),
+        EmployeeName: first.user_name,
+        Month: monthLabel(first.month),
+        MonthNumber: Number(String(first.month).slice(5, 7)),
+        Year: Number(String(first.month).slice(0, 4)),
+        Remark: remark,
+        Rows: rows.map((r) => {
+          const r4 = (x) => Math.round(Number(x || 0) * 10000) / 10000;   // SAP rejects long decimal tails
+          const km = r4(r.km);
+          const rate = r4(r.rate_per_km);
+          return {
+            Date: r.start_day,
+            StartDestination: r.from_location || '',
+            EndDestination: r.to_location || '',
+            Distance: r.distance_km == null ? '' : String(Math.round(Number(r.distance_km) * 100) / 100),
+            TADA: r4(Number(r.ta_amount || 0) + Number(r.da_amount || 0)),
+            CarAllowance: r4(r.car_allowance),
+            FuelAllowance: r4(r.fuel_allowance),
+            RatePerKm: rate,
+            TotalKm: km,
+            KmAllowance: r.km_allowance == null ? r4(km * rate) : r4(r.km_allowance),
+            LineTotal: r4(r.amount),
+          };
+        }),
+      };
+      const res = await bridge.post('/expense/sheet', payload, { timeout: 60000 });
+      await pool.query(
+        `UPDATE expenses SET sap_synced = TRUE, sap_doc_entry = $1, sap_sync_error = NULL, sap_synced_at = NOW()
+          WHERE id = ANY($2::int[])`, [res.data.DocEntry, ids]);
+      successCount += rows.length;
+    } catch (err) {
+      const message = err.response ? JSON.stringify(err.response.data) : err.message;
+      await pool.query('UPDATE expenses SET sap_sync_error = $1 WHERE id = ANY($2::int[])', [message, ids]);
+      errorCount += rows.length;
+      console.error(`[expense sync] ${rows.length} row(s) of "${first.user_name}" (${first.month}) failed: ${message}`);
+    }
+  }
+
+  if (errorCount > 0 && successCount === 0) {
+    expensePausedUntil = Date.now() + 5 * 60 * 1000;
+    console.error('[expense sync] every attempt failed - pausing for 5 minutes.');
+  } else if (successCount > 0) {
+    expensePausedUntil = 0;
+  }
+  if (ready.length > 0) {
+    await logSync('expense_up', errorCount === 0 ? 'success' : 'error', successCount, `${successCount} synced, ${errorCount} failed`);
+  }
+  return { successCount, errorCount, total: ready.length };
+}
+
 // ---------- PUSH ORDERS ----------
 
 async function pushPendingOrders() {
@@ -412,6 +533,7 @@ async function pullMasterData() {
 module.exports = {
   pushPendingOrders,
   pushPendingTimeSheets,
+  pushPendingExpenses,
   pullTimeSheetHistory,
   pullMasterData,
   pullCustomers,

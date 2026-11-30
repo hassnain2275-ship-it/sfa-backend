@@ -38,7 +38,7 @@ async function requireAuth(req, res, next) {
 
     // AUTH_MODE=local (default): original behaviour - a valid token is enough.
     // The live is-the-account-still-active check only applies in SAP mode.
-    if (String(process.env.AUTH_MODE || 'local').toLowerCase() !== 'sap') {
+    if (!['sap', 'synced'].includes(String(process.env.AUTH_MODE || 'local').toLowerCase())) {
       req.user = { id: payload.id, email: payload.email, role: payload.role };
       return next();
     }

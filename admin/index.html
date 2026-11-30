@@ -82,6 +82,15 @@
   .dlg p { margin:0 0 14px; font-weight:500; }
   .dlg input { width:100%; margin-bottom:14px; }
   .dlg .act { display:flex; gap:10px; justify-content:flex-end; }
+  #userDlg { position:fixed; inset:0; background:rgba(10,20,17,.5); display:flex; align-items:flex-start; justify-content:center; z-index:60; padding:20px; overflow-y:auto; }
+  #userDlg.hide { display:none; }
+  #userDlg .dlg { width:min(480px,100%); margin:4vh 0; }
+  #userDlg input, #userDlg select { width:100%; margin-bottom:12px; }
+  #userDlg h3 { margin:0 0 14px; font-size:18px; }
+  #userDlg .two { display:grid; grid-template-columns:1fr 1fr; gap:0 12px; }
+  #userDlg .hint { font-size:12px; color:var(--muted); margin:-6px 0 12px; }
+  #userDlg .chk { display:flex; align-items:center; gap:8px; margin-bottom:12px; color:var(--ink); }
+  #userDlg .chk input { width:auto; margin:0; }
 
   @media (max-width: 860px) {
     #app { grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto auto 1fr; grid-template-areas:"brand" "head" "nav" "main"; }
@@ -92,6 +101,18 @@
     nav button.on { box-shadow:inset 0 -3px 0 var(--accent); }
     main { padding:16px 14px 40px; }
   }
+  /* progress feedback */
+  @keyframes spin { to { transform:rotate(360deg); } }
+  @keyframes slide { 0% { left:-40%; } 100% { left:100%; } }
+  .spin { display:inline-block; width:16px; height:16px; border:2.5px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite; vertical-align:-3px; }
+  .spin.big { width:34px; height:34px; border-width:3.5px; color:var(--brand); }
+  button.btn.loading { opacity:.85; cursor:progress; pointer-events:none; }
+  button.btn .spin { margin-right:8px; }
+  .loadbox { display:flex; flex-direction:column; align-items:center; gap:12px; padding:56px 0; color:var(--muted); }
+  #busy { position:fixed; top:0; left:0; right:0; height:3px; z-index:99; overflow:hidden; opacity:0; pointer-events:none; transition:opacity .2s; }
+  #busy.on { opacity:1; }
+  #busy::after { content:''; position:absolute; top:0; bottom:0; width:40%; background:var(--accent); border-radius:2px; animation:slide 1s ease-in-out infinite; }
+  #login input:disabled { opacity:.6; }
   @media (prefers-reduced-motion: no-preference) { button.btn, nav button { transition:background .15s, filter .15s; } }
 </style>
 </head>
@@ -103,7 +124,7 @@
   <label>Email / User Code</label><input id="u" autocomplete="username" autocapitalize="none">
   <label>Password</label><input id="p" type="password" autocomplete="current-password">
   <div id="loginErr" class="msg bad hide"></div>
-  <button class="btn" style="width:100%" onclick="doLogin()">Log in</button>
+  <button class="btn" id="loginBtn" style="width:100%" onclick="doLogin()">Log in</button>
   <p class="note">For supervisors and admins. Field employees use the mobile app.</p>
 </section>
 
@@ -121,11 +142,34 @@
   </main>
 </div>
 
+<div id="userDlg" class="hide"><div class="dlg">
+  <h3 id="udTitle">Add user</h3>
+  <label>Full name</label><input id="ud_name" autocomplete="off">
+  <label>Login (email or user code)</label><input id="ud_login" autocomplete="off" autocapitalize="none">
+  <label id="ud_pwl">Password</label><input id="ud_pw" type="password" autocomplete="new-password">
+  <div class="two">
+    <div><label>Role</label><select id="ud_role"><option>salesman</option><option>supervisor</option><option>admin</option></select></div>
+    <div><label>Designation</label><input id="ud_des" autocomplete="off"></div>
+  </div>
+  <div class="two">
+    <div><label>SAP Sales Employee code</label><input id="ud_slp" inputmode="numeric" autocomplete="off"></div>
+    <div><label>SAP Employee ID</label><input id="ud_emp" inputmode="numeric" autocomplete="off"></div>
+  </div>
+  <div class="hint">Sales Employee code puts this person\u2019s orders under the right salesperson in SAP. Employee ID is used for expense sheets and time sheets. Both are optional.</div>
+  <label class="chk hide" id="ud_actl"><input type="checkbox" id="ud_act"> Account is active</label>
+  <div id="ud_err" class="msg bad hide"></div>
+  <div class="act"><button class="btn alt" onclick="closeUserDlg()">Cancel</button><button class="btn" id="ud_save" onclick="saveUser()">Save</button></div>
+</div></div>
+<div id="busy"></div>
 <div id="toasts"></div>
 <div id="modal" class="hide"><div class="dlg"><p id="mTxt"></p><input id="mIn" class="hide"><div class="act"><button class="btn alt" id="mNo">Cancel</button><button class="btn" id="mYes">OK</button></div></div></div>
 <script>
 'use strict';
-const API = 'https://sfa-backend-wniw.onrender.com/api/v1';
+// The dashboard talks to the same server that served this page, so it works on http://localhost:4000/admin/ and on
+// https://enlighten-paddle-untagged.ngrok-free.dev/admin/ without any setting. (Only when the file is opened straight
+// from disk does it fall back to the ngrok address.)
+const API = (/^https?:$/.test(location.protocol) ? location.origin : 'https://enlighten-paddle-untagged.ngrok-free.dev') + '/api/v1';
+const BASE_HEADERS = { 'ngrok-skip-browser-warning': '1' };   // stops ngrok's free-plan warning page from answering API calls
 let token = sessionStorage.getItem('sfa_admin_token');
 let me = null, employees = [], page = 'overview';
 const $ = (id) => document.getElementById(id);
@@ -136,10 +180,20 @@ const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kar
 
 
 function friendly(e) {
-  console.error(e); // technical detail goes to the browser console only
+  console.error(e); // technical detail goes to the browser console only, never to the screen
   const m = (e && e.message) ? String(e.message) : '';
-  if (!m || /failed to fetch|networkerror|load failed|network request failed/i.test(m)) return 'Cannot reach the server. Check your connection and try again.';
+  if (e && e.name === 'AbortError') return 'The server is taking too long to respond. Please try again in a moment.';
+  if (!m || e instanceof TypeError || /failed to fetch|network|load failed|timeout/i.test(m)) return 'We can\u2019t reach the server right now. Please check your connection and try again.';
+  if (e instanceof SyntaxError || e instanceof ReferenceError || e instanceof RangeError || /unexpected token|json|<!doctype|is not a function|undefined|cannot read/i.test(m)) return 'Something went wrong on our side. Please try again in a moment.';
   return m;
+}
+// every request goes through here: timeout + the thin progress bar at the top of the page
+let busyCount = 0;
+async function http(url, opts = {}, ms = 30000) {
+  const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), ms);
+  busyCount++; $('busy').classList.add('on');
+  try { return await fetch(url, { ...opts, signal: ctl.signal, headers: { ...BASE_HEADERS, ...(opts.headers || {}) } }); }
+  finally { clearTimeout(t); if (--busyCount <= 0) { busyCount = 0; $('busy').classList.remove('on'); } }
 }
 function toast(msg, bad) {
   const t = document.createElement('div'); t.className = 'toast' + (bad ? ' bad' : ''); t.textContent = msg;
@@ -159,10 +213,10 @@ const askConfirm = (m) => dialog(m, false);
 const askText = (m, d) => dialog(m, true, d);
 
 async function api(path, opts = {}) {
-  const r = await fetch(API + path, { ...opts, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
+  const r = await http(API + path, { ...opts, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
   const isJson = (r.headers.get('content-type') || '').includes('json');
   if (r.status === 401) { logout(); throw new Error('Session expired - please log in again'); }
-  const body = isJson ? await r.json() : await r.blob();
+  const body = isJson ? await r.json().catch(() => ({})) : await r.blob();
   if (!r.ok) {
     if (r.status >= 500) { console.error('Server error', r.status, body); throw new Error('Something went wrong on the server. Please try again in a moment.' + (body && body.ref ? ' (ref ' + body.ref + ')' : '')); }
     throw new Error((body && body.error) || 'Something went wrong. Please try again.');
@@ -170,18 +224,33 @@ async function api(path, opts = {}) {
   return body;
 }
 
+function setLoginBusy(on, label) {
+  const b = $('loginBtn');
+  b.classList.toggle('loading', on); b.disabled = on;
+  b.innerHTML = on ? '<span class="spin"></span>' + esc(label || 'Signing in\u2026') : 'Log in';
+  $('u').disabled = on; $('p').disabled = on;
+}
+let loginBusy = false;
 async function doLogin() {
+  if (loginBusy) return;
+  const u = $('u').value.trim(), pw = $('p').value;
   $('loginErr').classList.add('hide');
+  if (!u || !pw) { $('loginErr').textContent = 'Please enter your email or user code and your password.'; $('loginErr').classList.remove('hide'); return; }
+  loginBusy = true; setLoginBusy(true);
+  const slow = setTimeout(() => setLoginBusy(true, 'Still working\u2026 the server may be waking up'), 6000);
   try {
-    const u = $('u').value.trim();
-    const r = await fetch(API + '/auth/admin-login', { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ email: u, username: u, password: $('p').value }) });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j.error || 'Login failed');
-    if (!['admin', 'supervisor'].includes(j.user.role)) throw new Error('This dashboard is for supervisors and admins only.');
+    const r = await http(API + '/auth/admin-login', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: u, username: u, password: pw }) }, 60000);
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 429) throw new Error('Too many sign-in attempts. Please wait a few minutes and try again.');
+    if (r.status >= 500) { console.error('Login server error', r.status, j); throw new Error('The server had a problem signing you in. Please try again in a moment.'); }
+    if (!r.ok) throw new Error(j.error || 'Incorrect email / user code or password.');
+    if (!j.user || !['admin', 'supervisor'].includes(j.user.role)) throw new Error('This dashboard is for supervisors and admins only.');
     token = j.token; sessionStorage.setItem('sfa_admin_token', token);
+    setLoginBusy(true, 'Loading your dashboard\u2026');
     await start();
   } catch (e) { $('loginErr').textContent = friendly(e); $('loginErr').classList.remove('hide'); }
+  finally { clearTimeout(slow); loginBusy = false; setLoginBusy(false); }
 }
 function logout() { sessionStorage.removeItem('sfa_admin_token'); token = null; $('app').classList.add('hide'); $('login').classList.remove('hide'); }
 
@@ -197,17 +266,29 @@ async function start() {
   go('overview');
 }
 
-function filtersHtml(withEmp) {
+function filtersHtml(withEmp, oneDay) {
+  // Location History is one employee + one day: no "All", and no separate To date.
+  const emp = (oneDay && !window._emp && employees[0]) ? String(employees[0].id) : String(window._emp == null ? '' : window._emp);
+  if (oneDay) {
+    return '<div><label>Date</label><input type="date" id="f_from" value="' + (window._from || today()) + '"></div>' +
+      '<div><label>Employee</label><select id="f_emp">' +
+      employees.map((e) => '<option value="' + e.id + '"' + (emp === String(e.id) ? ' selected' : '') + '>' + esc(e.name) + '</option>').join('') + '</select></div>' +
+      '<button class="btn" onclick="applyFilters()">Show</button>';
+  }
   return '<div><label>From</label><input type="date" id="f_from" value="' + (window._from || today()) + '"></div>' +
     '<div><label>To</label><input type="date" id="f_to" value="' + (window._to || today()) + '"></div>' +
     (withEmp ? '<div><label>Employee</label><select id="f_emp"><option value="">All</option>' +
-      employees.map((e) => '<option value="' + e.id + '"' + (String(window._emp) === String(e.id) ? ' selected' : '') + '>' + esc(e.name) + '</option>').join('') + '</select></div>' : '') +
-    '<button class="btn" onclick="go(page)">Show</button>';
+      employees.map((e) => '<option value="' + e.id + '"' + (emp === String(e.id) ? ' selected' : '') + '>' + esc(e.name) + '</option>').join('') + '</select></div>' : '') +
+    '<button class="btn" onclick="applyFilters()">Show</button>';
 }
+// Show: remember what is typed/selected in the filter bar FIRST, then reload. (Reloading first rebuilt the bar
+// from the old values, which threw the chosen employee/dates away and put the filter back to "All".)
+function applyFilters() { qs(); go(page); }
 function qs() {
   const from = $('f_from') ? $('f_from').value : '', to = $('f_to') ? $('f_to').value : '', emp = $('f_emp') ? $('f_emp').value : '';
-  window._from = from; window._to = to; window._emp = emp;
-  const p = new URLSearchParams(); if (from) p.set('from', from); if (to) p.set('to', to); if (emp) p.set('employee_id', emp);
+  const one = page === 'locations';   // single-day page: To = From
+  window._from = from; window._to = one ? from : to; window._emp = emp;
+  const p = new URLSearchParams(); if (from) p.set('from', from); if (to || one) p.set('to', one ? from : to); if (emp) p.set('employee_id', emp);
   return p.toString();
 }
 async function download(kind) {
@@ -231,13 +312,13 @@ const tag = (s, label) => '<span class="tag ' + esc(s) + '">' + esc(label || Str
 async function go(k) {
   page = k;
   document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.k === k));
-  const out = $('out'); out.innerHTML = '<p class="note">Loading...</p>';
+  const out = $('out'); out.innerHTML = '<div class="loadbox"><span class="spin big"></span><span>Loading\u2026</span></div>';
   try {
     if (k === 'overview') { $('filters').innerHTML = ''; return await overview(out); }
     if (k === 'attendance') { $('filters').innerHTML = filtersHtml(true); return await attendance(out); }
     if (k === 'orders') { $('filters').innerHTML = filtersHtml(true); return await orders(out); }
     if (k === 'visits') { $('filters').innerHTML = filtersHtml(true); return await visits(out); }
-    if (k === 'locations') { $('filters').innerHTML = filtersHtml(true).replace('<label>To</label><input type="date" id="f_to" value="' + (window._to || today()) + '">', '<label>(one day)</label><input type="date" id="f_to" value="' + (window._to || today()) + '" disabled>'); return await locations(out); }
+    if (k === 'locations') { $('filters').innerHTML = filtersHtml(true, true); return await locations(out); }
     if (k === 'plans') { $('filters').innerHTML = ''; return await plans(out); }
     if (k === 'planreport') { return await planReport(out); }
     if (k === 'sapreports') { $('filters').innerHTML = ''; return await sapReports(out); }
@@ -345,9 +426,11 @@ async function photos(out) {
     '<div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(190px,1fr))">' + grid + '</div>';
 }
 async function locations(out) {
-  if (!$('f_emp') || !$('f_emp').value) { out.innerHTML = '<p class="note">Choose an employee and a date, then press Show.</p>'; return; }
+  if (!$('f_emp') || !$('f_emp').value) { out.innerHTML = '<p class="note">No employees to show yet.</p>'; return; }
   const d = await api('/admin/location-history?' + qs());
-  out.innerHTML = '<p class="note">' + d.points.length + ' location points on ' + esc(d.day) + '.</p>' +
+  const who = $('f_emp').selectedOptions[0] ? $('f_emp').selectedOptions[0].textContent : '';
+  if (!d.points.length) { out.innerHTML = '<div class="box"><div style="padding:16px;color:var(--muted)">No location points recorded for ' + esc(who) + ' on ' + esc(d.day) + '. Points appear after the employee checks in or the app sends live-tracking pings.</div></div>'; return; }
+  out.innerHTML = '<p class="note">' + esc(who) + ' &middot; ' + d.points.length + ' location points on ' + esc(d.day) + '.</p>' +
     table([{ h: 'Time', k: 'time' }, { h: 'Source', k: 'source' }, { h: 'Latitude', k: 'latitude', num: true, f: (v) => Number(v).toFixed(5) },
       { h: 'Longitude', k: 'longitude', num: true, f: (v) => Number(v).toFixed(5) },
       { h: 'Map', html: (r) => '<a href="https://www.google.com/maps?q=' + Number(r.latitude) + ',' + Number(r.longitude) + '" target="_blank" rel="noopener">open</a>' }], d.points);
@@ -578,12 +661,54 @@ async function retry(id) {
 async function users(out) {
   const list = await api('/admin/users');
   const mgrs = list.filter((u) => u.role === 'supervisor' || u.role === 'admin').map((u) => u.name);
-  const rows = list.map((u) => '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.email) + '</td><td>' + esc(u.sap_code) + '</td><td>' + esc(u.designation) + '</td>' +
+  window._users = list;
+  const rows = list.map((u) => '<tr><td>' + esc(u.name) + '</td><td>' + esc(u.login) + '</td><td>' + esc(u.sap_sales_employee_code || '-') + '</td><td>' + esc(u.sap_employee_id || '-') + '</td><td>' + esc(u.designation) + '</td>' +
     '<td>' + (u.is_active ? tag('synced', 'active') : tag('error', 'inactive')) + '</td>' +
     '<td><select onchange="setRole(' + u.id + ', this.value)">' + ['salesman', 'supervisor', 'admin'].map((r) => '<option' + (r === u.role ? ' selected' : '') + '>' + r + '</option>').join('') + '</select></td>' +
-    '<td><select onchange="setManager(' + u.id + ', this.value)"><option value="">-</option>' + mgrs.map((m) => '<option' + (m === u.manager_name ? ' selected' : '') + '>' + esc(m) + '</option>').join('') + '</select></td></tr>').join('');
-  out.innerHTML = '<div class="box"><table><thead><tr><th>Name</th><th>Email</th><th>SAP code</th><th>Designation</th><th>Status</th><th>Role</th><th>Reports to (team)</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<td><select onchange="setManager(' + u.id + ', this.value)"><option value="">-</option>' + mgrs.map((m) => '<option' + (m === u.manager_name ? ' selected' : '') + '>' + esc(m) + '</option>').join('') + '</select></td>' +
+    '<td><button class="btn alt small" onclick="openUserDlg(' + u.id + ')">Edit</button></td></tr>').join('');
+  out.innerHTML = '<div style="display:flex;justify-content:flex-end;margin-bottom:12px"><button class="btn" onclick="openUserDlg()">+ Add user</button></div>' +
+    '<div class="box"><table><thead><tr><th>Name</th><th>Login</th><th>Sales Emp. code</th><th>Employee ID</th><th>Designation</th><th>Status</th><th>Role</th><th>Reports to (team)</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
     '<p class="note">A supervisor sees the employees whose "Reports to" is that supervisor. Changes are written to the audit log. You cannot change your own role.</p>';
+}
+// ---- add / edit user dialog
+let editingUser = null;
+function openUserDlg(id) {
+  const u = id ? (window._users || []).find((x) => x.id === id) : null;
+  editingUser = u || null;
+  $('udTitle').textContent = u ? 'Edit user' : 'Add user';
+  $('ud_name').value = u ? u.name : ''; $('ud_des').value = u ? u.designation : '';
+  $('ud_login').value = u ? u.email : ''; $('ud_login').disabled = !!u;
+  $('ud_role').value = u ? u.role : 'salesman'; $('ud_role').disabled = !!u;          // role of existing users is changed in the table
+  $('ud_slp').value = u ? u.sap_sales_employee_code : ''; $('ud_emp').value = u ? u.sap_employee_id : '';
+  const pwOk = !u || u.is_local;                                                        // SAP users sign in with their SAP password
+  $('ud_pw').value = ''; $('ud_pw').classList.toggle('hide', !pwOk); $('ud_pwl').classList.toggle('hide', !pwOk);
+  $('ud_pwl').textContent = u ? 'New password (leave empty to keep the current one)' : 'Password';
+  $('ud_actl').classList.toggle('hide', !u); $('ud_act').checked = u ? u.is_active !== false : true;
+  $('ud_err').classList.add('hide'); $('userDlg').classList.remove('hide'); $('ud_name').focus();
+}
+function closeUserDlg() { $('userDlg').classList.add('hide'); }
+async function saveUser() {
+  const err = (m) => { $('ud_err').textContent = m; $('ud_err').classList.remove('hide'); };
+  $('ud_err').classList.add('hide');
+  const body = { name: $('ud_name').value.trim(), designation: $('ud_des').value.trim(),
+    sap_sales_employee_code: $('ud_slp').value.trim(), sap_employee_id: $('ud_emp').value.trim() };
+  if (body.name.length < 2) return err('Please enter the full name.');
+  const btn = $('ud_save'); btn.classList.add('loading'); btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Saving\u2026';
+  try {
+    if (editingUser) {
+      if ($('ud_pw').value) body.password = $('ud_pw').value;
+      body.is_active = $('ud_act').checked;
+      await api('/admin/users/' + editingUser.id, { method: 'PATCH', body: JSON.stringify(body) });
+      toast('User updated');
+    } else {
+      body.login = $('ud_login').value.trim(); body.password = $('ud_pw').value; body.role = $('ud_role').value;
+      const r = await api('/admin/users', { method: 'POST', body: JSON.stringify(body) });
+      toast('User created. They can sign in to the app with: ' + r.login);
+    }
+    closeUserDlg(); go('users');
+  } catch (e) { err(friendly(e)); }
+  finally { btn.classList.remove('loading'); btn.disabled = false; btn.textContent = 'Save'; }
 }
 async function setRole(id, role) { try { await api('/admin/users/' + id + '/role', { method: 'PATCH', body: JSON.stringify({ role }) }); } catch (e) { toast(friendly(e), true); go('users'); } }
 async function setManager(id, m) { try { await api('/admin/users/' + id + '/manager', { method: 'PATCH', body: JSON.stringify({ manager_name: m }) }); } catch (e) { toast(friendly(e), true); go('users'); } }

@@ -3,12 +3,14 @@
 const {
   pushPendingOrders,
   pushPendingTimeSheets,
+  pushPendingExpenses,
   pullMasterData,
   pullUsers
 } = require('./sapService');
 
 let orderSyncRunning = false;
 let timeSheetSyncRunning = false;
+let expenseSyncRunning = false;
 let masterDataSyncRunning = false;
 let userSyncRunning = false;
 
@@ -59,6 +61,22 @@ function startSyncScheduler() {
     }
   }, timeSheetInterval);
 
+  // Expense sheet rows -> SAP "Expense Sheet" UDO
+  setInterval(async () => {
+    if (expenseSyncRunning) return;
+    expenseSyncRunning = true;
+    try {
+      const result = await pushPendingExpenses();
+      if (result.total > 0) {
+        console.log(`[expense sync] ${result.successCount} synced, ${result.errorCount} failed`);
+      }
+    } catch (err) {
+      console.error('[expense sync] failed:', err.message);
+    } finally {
+      expenseSyncRunning = false;
+    }
+  }, Number(process.env.SAP_EXPENSE_SYNC_INTERVAL_MS || 60000));
+
   // Master data
   setInterval(async () => {
     if (masterDataSyncRunning) return;
@@ -92,7 +110,7 @@ function startSyncScheduler() {
   };
   // Only in SAP mode: in local mode the users table is managed by hand and must
   // not be touched by a SAP sync.
-  if (String(process.env.AUTH_MODE || 'local').toLowerCase() === 'sap') {
+  if (['sap', 'synced'].includes(String(process.env.AUTH_MODE || 'local').toLowerCase())) {
     setInterval(runUserSync, userInterval);
     setTimeout(runUserSync, 10000); // once shortly after startup
   }

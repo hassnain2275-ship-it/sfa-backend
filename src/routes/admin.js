@@ -7,8 +7,10 @@
 //   salesman   - no access (403)
 const express = require('express');
 const ExcelJS = require('exceljs');
+const bcrypt = require('bcrypt');
 const pool = require('../db');
-const { requireAuth, requireRole } = require('../middleware/auth');
+const { requireAuth, requireRole, invalidateUserCache } = require('../middleware/auth');
+const invalidateUserCacheSafe = (id) => { try { invalidateUserCache(id); } catch (_) {} };
 const rules = require('../services/dailyRules');
 
 const router = express.Router();
@@ -423,7 +425,67 @@ router.get('/users', requireRole('admin'), wrap(async (req, res) => {
     id: u.id, name: u.name, email: u.email, role: u.role, manager_name: u.manager_name || '',
     sap_code: u.sap_user_code || u.sap_sales_employee_code || '', designation: u.designation || '',
     is_active: u.is_active === undefined ? true : u.is_active, role_override: u.role_override || null,
+    login: u.sap_user_code || String(u.email || '').replace(/@sfa\.local$/i, ''),   // what the person types to sign in
+    is_local: !u.sap_user_code,                       // created in this dashboard (password lives here, not in SAP)
+    sap_sales_employee_code: u.sap_sales_employee_code == null ? '' : String(u.sap_sales_employee_code),
+    sap_employee_id: u.sap_employee_id == null ? '' : String(u.sap_employee_id),
   })));
+}));
+
+// digits-only SAP codes: '' -> null, bad value -> NaN
+const codeOrNull = (v) => { const t = String(v == null ? '' : v).trim(); if (!t) return null; return /^\d{1,9}$/.test(t) ? Number(t) : NaN; };
+
+// Create a user right here (works with the mobile app login immediately; no SAP user needed)
+router.post('/users', requireRole('admin'), wrap(async (req, res) => {
+  const name = String(req.body.name || '').trim();
+  const login = String(req.body.login || '').trim();
+  const password = String(req.body.password || '');
+  const role = String(req.body.role || 'salesman');
+  const designation = String(req.body.designation || '').trim() || null;
+  const slp = codeOrNull(req.body.sap_sales_employee_code);
+  const emp = codeOrNull(req.body.sap_employee_id);
+  if (name.length < 2) return res.status(400).json({ error: 'Please enter the full name.' });
+  if (!/^[A-Za-z0-9._@+-]{3,100}$/.test(login)) return res.status(400).json({ error: 'The login can use letters, numbers and . _ @ + - only (at least 3 characters).' });
+  if (password.length < 6) return res.status(400).json({ error: 'The password must be at least 6 characters.' });
+  if (!ROLES.includes(role)) return res.status(400).json({ error: `Role must be one of: ${ROLES.join(', ')}` });
+  if (Number.isNaN(slp) || Number.isNaN(emp)) return res.status(400).json({ error: 'SAP codes must be numbers.' });
+  const email = login.includes('@') ? login.toLowerCase() : login.toLowerCase() + '@sfa.local';
+  const dup = await pool.query('SELECT 1 FROM users WHERE LOWER(email) = $1 OR LOWER(sap_user_code) = LOWER($2) LIMIT 1', [email, login]);
+  if (dup.rows.length) return res.status(409).json({ error: 'A user with this login already exists.' });
+  const hash = await bcrypt.hash(password, 10);
+  const ins = await pool.query(
+    `INSERT INTO users (name, email, password_hash, role, designation, sap_sales_employee_code, sap_employee_id, is_active)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE) RETURNING id`, [name, email, hash, role, designation, slp, emp]);
+  if (await colExists('users', 'role_override')) await pool.query('UPDATE users SET role_override=$1 WHERE id=$2', [role, ins.rows[0].id]);
+  await audit(req, 'user_create', 'user', ins.rows[0].id, { login: email, role });
+  res.json({ ok: true, id: ins.rows[0].id, login: email });
+}));
+
+// Edit: name, designation, active, SAP codes and (for dashboard-made accounts) the password
+router.patch('/users/:id', requireRole('admin'), wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  const u = (await pool.query('SELECT * FROM users WHERE id=$1', [id])).rows[0];
+  if (!u) return res.status(404).json({ error: 'User not found' });
+  const sets = []; const vals = []; const add = (c, v) => { vals.push(v); sets.push(`${c} = $${vals.length}`); };
+  if (req.body.name !== undefined) { const n = String(req.body.name).trim(); if (n.length < 2) return res.status(400).json({ error: 'Please enter the full name.' }); add('name', n); }
+  if (req.body.designation !== undefined) add('designation', String(req.body.designation).trim() || null);
+  if (req.body.sap_sales_employee_code !== undefined) { const v = codeOrNull(req.body.sap_sales_employee_code); if (Number.isNaN(v)) return res.status(400).json({ error: 'SAP codes must be numbers.' }); add('sap_sales_employee_code', v); }
+  if (req.body.sap_employee_id !== undefined) { const v = codeOrNull(req.body.sap_employee_id); if (Number.isNaN(v)) return res.status(400).json({ error: 'SAP codes must be numbers.' }); add('sap_employee_id', v); }
+  if (req.body.is_active !== undefined) {
+    if (id === req.user.id && !req.body.is_active) return res.status(400).json({ error: 'You cannot deactivate your own account.' });
+    add('is_active', !!req.body.is_active);
+  }
+  if (req.body.password) {
+    if (u.sap_user_code) return res.status(400).json({ error: 'This user signs in with the SAP password. Change it in SAP.' });
+    if (String(req.body.password).length < 6) return res.status(400).json({ error: 'The password must be at least 6 characters.' });
+    add('password_hash', await bcrypt.hash(String(req.body.password), 10));
+  }
+  if (!sets.length) return res.json({ ok: true });
+  vals.push(id);
+  await pool.query(`UPDATE users SET ${sets.join(', ')} WHERE id = $${vals.length}`, vals);
+  invalidateUserCacheSafe(id);
+  await audit(req, 'user_edit', 'user', id, { fields: Object.keys(req.body).filter((k) => k !== 'password') .concat(req.body.password ? ['password'] : []) });
+  res.json({ ok: true });
 }));
 
 router.patch('/users/:id/role', requireRole('admin'), wrap(async (req, res) => {

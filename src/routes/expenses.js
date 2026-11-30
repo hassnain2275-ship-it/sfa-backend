@@ -5,6 +5,8 @@ const { requireAuth } = require('../middleware/auth');
 const router = express.Router();
 
 const VALID_TYPES = ['travel', 'ta_da', 'outstation', 'other', 'absence'];
+// Remark used when the employee did not type one of their own (also what the SAP sheet header shows).
+const AUTO_REMARK = 'Auto-calculated from SFA App';
 
 // The expense sheet can only be booked for TODAY (company time zone). A row typed offline can reach the server a
 // little later, so up to EXPENSE_MAX_BACKDATE_DAYS (default 3) days back is still accepted; the future never is.
@@ -61,7 +63,7 @@ async function insertExpense(userId, payload) {
     nights, ta_amount, da_amount,
     category, absence_reason, remarks,
     detail, fuel_allowance, car_allowance, distance_km,
-    expense_date, created_offline,
+    expense_date, created_offline, expense_month,
   } = payload;
 
   if (!VALID_TYPES.includes(expense_type)) {
@@ -74,6 +76,7 @@ async function insertExpense(userId, payload) {
   }
 
   const total = computeAmount(expense_type, payload);
+  const finalRemarks = (remarks && String(remarks).trim()) ? String(remarks).trim() : (expense_type === 'travel' ? AUTO_REMARK : null);
   const startDate = start_date || (expense_date ? expense_date.slice(0, 10) : null);
   const endDate = end_date || startDate;
 
@@ -83,7 +86,7 @@ async function insertExpense(userId, payload) {
     km ?? null, rate_per_km ?? null,
     from_location ?? null, to_location ?? null, town ?? null, sub_town ?? null, area ?? null,
     startDate, endDate, nights ?? null, ta_amount ?? null, da_amount ?? null,
-    category ?? null, absence_reason ?? null, remarks ?? null,
+    category ?? null, absence_reason ?? null, finalRemarks,
     total, expense_date || new Date(), !!created_offline,
   ];
 
@@ -110,7 +113,7 @@ async function insertExpense(userId, payload) {
     // keep the three new values in the existing `remarks` text so nothing is lost
     const extras = [detail, fuel_allowance ? `Fuel ${fuel_allowance}` : null, car_allowance ? `Car ${car_allowance}` : null]
       .filter(Boolean).join('; ');
-    if (extras) baseValues[21] = [remarks, extras].filter(Boolean).join(' | ');
+    if (extras) baseValues[21] = [finalRemarks, extras].filter(Boolean).join(' | ');
     result = await pool.query(
       `INSERT INTO expenses
         (client_uuid, user_id, expense_type,
@@ -123,6 +126,17 @@ async function insertExpense(userId, payload) {
        RETURNING id`,
       baseValues
     );
+  }
+  // Expense Month (SAP field U_EXPM) as 'YYYY-MM'. Taken from the app; if missing/invalid, from the row's date.
+  // Best-effort statement so a database that has not run 010_expense_sap.sql yet keeps working.
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(String(expense_month || '')) ? String(expense_month) : String(startDate || '').slice(0, 7);
+  if (/^\d{4}-\d{2}$/.test(month)) {
+    try {
+      await pool.query('UPDATE expenses SET expense_month = $1 WHERE id = $2', [month, result.rows[0].id]);
+    } catch (err) {
+      if (err.code !== '42703') throw err;
+      console.warn('[expenses] expense_month column missing - run migrations/010_expense_sap.sql');
+    }
   }
   // Expense sheet v2 (sql 009): Distance and KM Allowance (= Total KM x Rate Per KM, always worked out here).
   // Separate best-effort statement so a database that has not run 009 yet keeps working.
@@ -196,3 +210,4 @@ module.exports = router;
 // insert/compute logic as every manually-entered expense - one source of
 // truth for how a 'travel' amount gets calculated, no duplicated formula.
 module.exports.insertExpense = insertExpense;
+module.exports.AUTO_REMARK = AUTO_REMARK;

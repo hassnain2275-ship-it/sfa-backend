@@ -11,7 +11,9 @@ const router = express.Router();
 //   local (DEFAULT) - the original login: e-mail + password stored in our own users table.
 //   sap             - login is verified against SAP (see sapLogin below).
 // Switching is just changing this variable and restarting Node - no code change.
-const isSapMode = () => String(process.env.AUTH_MODE || 'local').toLowerCase() === 'sap';
+// 'synced' is accepted as an alias of 'sap' (your .env says AUTH_MODE=synced; before this fix that value was
+// not recognised, so the server silently fell back to 'local' and the empty users table locked everybody out).
+const isSapMode = () => ['sap', 'synced'].includes(String(process.env.AUTH_MODE || 'local').toLowerCase());
 
 // When the SAP bridge is unreachable (server off, ngrok down), allow people who
 // have logged in successfully before to get back in with the same password.
@@ -57,6 +59,7 @@ function publicUser(user) {
     email: user.email,
     role: user.role,
     sap_user_code: user.sap_user_code,
+    sap_employee_id: user.sap_employee_id,
     designation: user.designation,
   };
 }
@@ -73,6 +76,26 @@ async function sapLogin(req, res) {
     const lk = failKey(req, username);
     const waitMs = blockedForMs(lk);
     if (waitMs) return tooMany(res, waitMs);
+
+    // Accounts created in the admin dashboard have no SAP user code: their password is checked here, not in SAP.
+    const { rows: localRows } = await pool.query(
+      `SELECT * FROM users
+        WHERE sap_user_code IS NULL AND password_hash <> '!sap-managed'
+          AND (LOWER(email) = LOWER($1) OR LOWER(email) = LOWER($1) || '@sfa.local') LIMIT 1`, [username]);
+    if (localRows[0]) {
+      const lu = localRows[0];
+      if (!(await bcrypt.compare(password, lu.password_hash))) {
+        recordFailure(lk);
+        return res.status(401).json({ error: 'Invalid user code or password' });
+      }
+      if (lu.is_active === false) {
+        return res.status(403).json({ error: 'Your account is not active for the SFA app. Contact your administrator.', code: 'ACCOUNT_DISABLED' });
+      }
+      clearFailures(lk);
+      await pool.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [lu.id]);
+      invalidateUserCache(lu.id);
+      return res.json({ token: issueToken(lu), user: publicUser(lu) });
+    }
 
     let sapInfo = null;
     try {
@@ -134,23 +157,29 @@ async function localLogin(req, res) {
     if (!email || !password) {
       return res.status(400).json({ error: 'email and password are required' });
     }
-    const result = await pool.query('SELECT * FROM users WHERE email = $1', [email]);
+    // Users are created in the admin dashboard. The login can be typed with or without "@sfa.local".
+    const lk = failKey(req, email);
+    const waitMs = blockedForMs(lk);
+    if (waitMs) return tooMany(res, waitMs);
+    const result = await pool.query(
+      `SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(email) = LOWER($1) || '@sfa.local' LIMIT 1`, [email]);
     const user = result.rows[0];
-    if (!user) return res.status(401).json({ error: 'Invalid credentials' });
-
-    const match = await bcrypt.compare(password, user.password_hash);
-    if (!match) return res.status(401).json({ error: 'Invalid credentials' });
+    const match = !!user && !!user.password_hash && user.password_hash !== '!sap-managed' &&
+      await bcrypt.compare(String(password), user.password_hash);
+    if (!match) { recordFailure(lk); return res.status(401).json({ error: 'Invalid user code or password' }); }
+    if (user.is_active === false) {
+      return res.status(403).json({ error: 'Your account is not active for the SFA app. Contact your administrator.', code: 'ACCOUNT_DISABLED' });
+    }
+    clearFailures(lk);
+    invalidateUserCache(user.id);
+    try { await pool.query('UPDATE users SET last_login_at = NOW() WHERE id = $1', [user.id]); } catch (_) { /* column optional */ }
 
     const token = jwt.sign(
       { id: user.id, email: user.email, role: user.role },
       process.env.JWT_SECRET,
       { expiresIn: '7d' } // long-lived: salesmen shouldn't have to re-login constantly in the field
     );
-
-    res.json({
-      token,
-      user: { id: user.id, name: user.name, email: user.email, role: user.role },
-    });
+    res.json({ token, user: publicUser(user) });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: 'Login failed' });
@@ -170,7 +199,8 @@ async function adminLogin(req, res) {
     const waitMs = blockedForMs(key);
     if (waitMs) return tooMany(res, waitMs);
 
-    const { rows } = await pool.query('SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(sap_user_code) = LOWER($1) ORDER BY (LOWER(email) = LOWER($1)) DESC LIMIT 1', [email]);
+    const { rows } = await pool.query(`SELECT * FROM users WHERE LOWER(email) = LOWER($1) OR LOWER(email) = LOWER($1) || '@sfa.local' OR LOWER(sap_user_code) = LOWER($1)
+        ORDER BY (LOWER(email) = LOWER($1)) DESC LIMIT 1`, [email]);
     const user = rows[0];
     const good = !!user && user.is_active !== false && ['admin', 'supervisor'].includes(user.role) &&
       !!user.password_hash && user.password_hash !== '!sap-managed' && await bcrypt.compare(password, user.password_hash);
@@ -190,8 +220,9 @@ router.post('/login', (req, res) => (isSapMode() ? sapLogin(req, res) : localLog
 // POST /api/v1/auth/register - ORIGINAL behaviour, available only in local mode.
 // (In SAP mode accounts come from SAP, so registration is closed.)
 router.post('/register', async (req, res) => {
-  if (isSapMode()) {
-    return res.status(404).json({ error: 'Registration is disabled - accounts come from SAP' });
+  if (isSapMode() || String(process.env.ALLOW_SELF_REGISTER || 'false').toLowerCase() !== 'true') {
+    // users are created by an admin in the dashboard (Users & Roles > Add user)
+    return res.status(404).json({ error: 'Registration is disabled - ask your administrator to create your account' });
   }
   try {
     // `role` from the request is deliberately IGNORED: self-registration always makes a plain salesman.

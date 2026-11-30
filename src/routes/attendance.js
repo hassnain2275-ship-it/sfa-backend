@@ -271,7 +271,7 @@ router.post('/signout', requireAuth, async (req, res) => {
             rate_per_km: ratePerKm,
             start_date: todayStr,
             end_date: todayStr,
-            remarks: 'Auto-calculated from check-in / sign-out GPS',
+            remarks: 'Auto-calculated from SFA App',
           });
         } catch (expenseErr) {
           // Sign-out itself must still succeed even if this side-effect
