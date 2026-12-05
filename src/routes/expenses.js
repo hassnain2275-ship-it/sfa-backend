@@ -3,6 +3,7 @@ const pool = require('../db');
 const { requireAuth } = require('../middleware/auth');
 
 const router = express.Router();
+const { hasCheckedInToday, CHECKIN_REQUIRED_MESSAGE } = require('../services/checkin');
 
 const VALID_TYPES = ['travel', 'ta_da', 'outstation', 'other', 'absence'];
 // Remark used when the employee did not type one of their own (also what the SAP sheet header shows).
@@ -156,6 +157,7 @@ router.post('/', requireAuth, async (req, res) => {
   try {
     const dateError = sheetDateError(req.body, 0); // a direct online save: strictly today
     if (dateError) return res.status(400).json({ error: dateError });
+    if (!(await hasCheckedInToday(req.user.id))) return res.status(403).json({ error: CHECKIN_REQUIRED_MESSAGE });
     const result = await insertExpense(req.user.id, { ...req.body, created_offline: false });
     res.status(201).json(result);
   } catch (err) {

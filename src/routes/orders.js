@@ -1,6 +1,7 @@
 const express = require('express');
 const pool = require('../db');
 const { requireAuth } = require('../middleware/auth');
+const { hasCheckedInToday, CHECKIN_REQUIRED_MESSAGE } = require('../services/checkin');
 const router = express.Router();
 
 // Largest discount an employee may type for a line (percent). Set MAX_DISCOUNT_PCT in .env to limit it.
@@ -80,6 +81,7 @@ async function insertOrder(userId, orderPayload) {
 
 router.post('/', requireAuth, async (req, res) => {
   try {
+    if (!(await hasCheckedInToday(req.user.id))) return res.status(403).json({ error: CHECKIN_REQUIRED_MESSAGE });
     // Out of stock: a short, clear message instead of a SAP error. Orders created offline (sync-batch)
     // are accepted as they come; set BLOCK_ZERO_STOCK=off in .env to stop checking here too.
     if (String(process.env.BLOCK_ZERO_STOCK || 'on').toLowerCase() === 'on' && Array.isArray(req.body.items)) {

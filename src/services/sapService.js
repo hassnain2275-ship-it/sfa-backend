@@ -261,6 +261,7 @@ async function pushPendingExpenses() {
         EmployeeName: first.user_name,
         Month: monthLabel(first.month),
         MonthNumber: Number(String(first.month).slice(5, 7)),
+        MonthCode: String(first.month).slice(5, 7) + '-' + String(first.month).slice(2, 4),   // SAP's own format: 12-26
         Year: Number(String(first.month).slice(0, 4)),
         Remark: remark,
         Rows: rows.map((r) => {
